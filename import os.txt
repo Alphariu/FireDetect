@@ -1,0 +1,192 @@
+import os
+import sys
+import argparse
+import sqlite3
+import hashlib
+import datetime
+from io import BytesIO
+from PIL import Image, UnidentifiedImageError
+
+#!/usr/bin/env python3
+"""
+Crear/llenar una base de datos SQLite con metadata de imágenes en una carpeta.
+- Guarda: filename, relative path, absolute path, filesize, width, height, sha256, added_at
+- Opcional: guarda el BLOB de la imagen y/o una miniatura
+Uso:
+    python images_to_db.py --folder /ruta/a/imagenes --db images.db [--store-blob] [--thumb-size 128]
+"""
+
+try:
+except Exception:
+    print("Instale Pillow: pip install pillow", file=sys.stderr)
+    raise
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".webp"}
+
+
+def create_tables(conn, store_blob=False, store_thumb=False):
+    cur = conn.cursor()
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS images (
+        id INTEGER PRIMARY KEY,
+        filename TEXT NOT NULL,
+        relpath TEXT,
+        abspath TEXT NOT NULL,
+        filesize INTEGER,
+        width INTEGER,
+        height INTEGER,
+        sha256 TEXT UNIQUE,
+        added_at TEXT
+        {blob_col}
+        {thumb_col}
+    )
+    """.format(
+        blob_col=", image_blob BLOB" if store_blob else "",
+        thumb_col=", thumb_blob BLOB" if store_thumb else ""
+    ))
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_images_sha256 ON images(sha256)")
+    conn.commit()
+
+
+def sha256_file(path, block_size=65536):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(block_size), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def image_to_bytes(img, format="JPEG", quality=85):
+    out = BytesIO()
+    img.save(out, format=format, quality=quality)
+    return out.getvalue()
+
+
+def process_folder(folder, db_path, store_blob=False, thumb_size=0, commit_every=200):
+    folder = os.path.abspath(folder)
+    conn = sqlite3.connect(db_path)
+    create_tables(conn, store_blob=store_blob, store_thumb=thumb_size > 0)
+    cur = conn.cursor()
+
+    total = 0
+    inserted = 0
+    skipped = 0
+
+    # Collect files
+    file_paths = []
+    for root, _, files in os.walk(folder):
+        for fn in files:
+            if os.path.splitext(fn)[1].lower() in IMAGE_EXTS:
+                file_paths.append(os.path.join(root, fn))
+    total = len(file_paths)
+    print(f"Archivos detectados: {total}")
+
+    for i, path in enumerate(file_paths, start=1):
+        try:
+            abspath = os.path.abspath(path)
+            relpath = os.path.relpath(path, folder)
+            filesize = os.path.getsize(path)
+            # compute sha256
+            sha = sha256_file(path)
+
+            # skip if exists
+            cur.execute("SELECT id FROM images WHERE sha256 = ?", (sha,))
+            if cur.fetchone():
+                skipped += 1
+                if i % 100 == 0:
+                    print(f"[{i}/{total}] Skipped (dup): {relpath}")
+                continue
+
+            width = height = None
+            image_blob = None
+            thumb_blob = None
+
+            try:
+                with Image.open(path) as img:
+                    width, height = img.size
+
+                    if store_blob:
+                        # store compressed JPEG blob if not already JPEG/PNG decisions
+                        fmt = img.format or "JPEG"
+                        # convert to RGB for formats like PNG with alpha if saving JPEG
+                        if fmt.upper() not in ("JPEG", "JPG") and store_blob:
+                            try:
+                                img_rgb = img.convert("RGB")
+                                image_blob = image_to_bytes(img_rgb, format="JPEG")
+                            except Exception:
+                                # fallback to original bytes
+                                with open(path, "rb") as f:
+                                    image_blob = f.read()
+                        else:
+                            # save original format bytes
+                            with open(path, "rb") as f:
+                                image_blob = f.read()
+
+                    if thumb_size > 0:
+                        thumb = img.copy()
+                        thumb.thumbnail((thumb_size, thumb_size))
+                        # store thumbnail as JPEG
+                        if thumb.mode in ("RGBA", "LA"):
+                            thumb = thumb.convert("RGB")
+                        thumb_blob = image_to_bytes(thumb, format="JPEG", quality=75)
+            except UnidentifiedImageError:
+                # not a valid image despite extension
+                print(f"[{i}/{total}] Ignored (no image): {relpath}")
+                skipped += 1
+                continue
+            except Exception as e:
+                print(f"[{i}/{total}] Error procesando {relpath}: {e}", file=sys.stderr)
+                skipped += 1
+                continue
+
+            added_at = datetime.datetime.utcnow().isoformat()
+
+            cols = ["filename", "relpath", "abspath", "filesize", "width", "height", "sha256", "added_at"]
+            placeholders = ",".join(["?"] * len(cols))
+            values = [os.path.basename(path), relpath, abspath, filesize, width, height, sha, added_at]
+
+            if store_blob:
+                cols.append("image_blob")
+                placeholders += ",?"
+                values.append(sqlite3.Binary(image_blob) if image_blob is not None else None)
+            if thumb_size > 0:
+                cols.append("thumb_blob")
+                placeholders += ",?"
+                values.append(sqlite3.Binary(thumb_blob) if thumb_blob is not None else None)
+
+            sql = "INSERT OR IGNORE INTO images ({}) VALUES ({})".format(", ".join(cols), placeholders)
+            cur.execute(sql, values)
+            if cur.rowcount:
+                inserted += 1
+
+            if i % commit_every == 0:
+                conn.commit()
+                print(f"[{i}/{total}] Progreso: inserted={inserted}, skipped={skipped}")
+
+        except KeyboardInterrupt:
+            print("Interrumpido por usuario.")
+            break
+
+    conn.commit()
+    conn.close()
+    print(f"Finalizado. Total: {total}, Inserted: {inserted}, Skipped: {skipped}")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Indexar imágenes en una carpeta a SQLite")
+    p.add_argument("--folder", "-f", required=True, help="Carpeta con imágenes")
+    p.add_argument("--db", "-d", default="images.db", help="Archivo SQLite de salida")
+    p.add_argument("--store-blob", action="store_true", help="Guardar el BLOB de la imagen en la DB (aumenta tamaño)")
+    p.add_argument("--thumb-size", type=int, default=0, help="Generar y guardar miniatura (px), 0 = desactivar")
+    p.add_argument("--commit-every", type=int, default=200, help="Commit cada N registros")
+    args = p.parse_args()
+
+    if not os.path.isdir(args.folder):
+        print("La carpeta especificada no existe.", file=sys.stderr)
+        sys.exit(1)
+
+    process_folder(args.folder, args.db, store_blob=args.store_blob, thumb_size=args.thumb_size, commit_every=args.commit_every)
+
+
+if __name__ == "__main__":
+    main()
