@@ -1,0 +1,455 @@
+// =============================================
+// PROGRAMA MODIFICADO: DESCARGAR TODAS LAS IMÁGENES DISPONIBLES
+// LANDSAT EN COLOR REAL + MODIS EN SU RESOLUCIÓN ÓPTIMA
+// REGIÓN: MADERA, CHIHUAHUA, MÉXICO
+// =============================================
+
+// 0) PARÁMETROS DEL USUARIO
+// =========================
+// Región de Madera, Chihuahua - Área forestal
+var ROI = ee.Geometry.Rectangle([-108.8, 29.0, -106.2, 29.8]); // Región de Madera, Chihuahua
+
+var DATE_START = '2024-01-05';  // Fechas con datos reales
+var DATE_END = '2025-01-10';
+
+// Resoluciones ÓPTIMAS para cada sensor
+var SCALE_LANDSAT = 30;    // Alta resolución para Landsat
+var SCALE_MODIS = 500;     // Resolución óptima para MODIS (no 1000m)
+var SCALE_VIIRS = 375;     // Resolución nativa VIIRS
+var FIREMASK_THRESHOLD = 7;
+
+// CARPETA DE DESTINO EN GOOGLE DRIVE
+var DRIVE_FOLDER = 'FireDetect';
+
+// =====================
+// 1) DIAGNÓSTICO INICIAL
+// =====================
+print('=== DIAGNÓSTICO INICIAL - MADERA, CHIHUAHUA ===');
+print('📍 Región: Área forestal de Madera, Chihuahua, México');
+print('🗺️ Coordenadas aproximadas:', ROI);
+
+// Verificar datos MODIS
+var modisTest = ee.ImageCollection('MODIS/061/MOD14A1')
+  .filterBounds(ROI)
+  .filterDate(DATE_START, DATE_END);
+print('Imágenes MODIS disponibles:', modisTest.size());
+
+// Verificar datos VIIRS FIRMS
+var firmsTest = ee.FeatureCollection('FIRMS')
+  .filterBounds(ROI)
+  .filterDate(DATE_START, DATE_END);
+print('Puntos FIRMS disponibles:', firmsTest.size());
+
+// Verificar datos Landsat
+var landsatTest = ee.ImageCollection('LANDSAT/LC08/C02/T1_L2')
+  .filterBounds(ROI)
+  .filterDate(DATE_START, DATE_END);
+print('Imágenes Landsat disponibles:', landsatTest.size());
+
+// =====================
+// 2) FUNCIONES AUXILIARES
+// =====================
+
+// Genera lista de fechas día a día
+function listDailyDates(start, end) {
+  var startDate = ee.Date(start);
+  var endDate = ee.Date(end);
+  var nDays = endDate.difference(startDate, 'day').toInt();
+  
+  return ee.List.sequence(0, nDays.subtract(1))
+    .map(function(dayOffset) { 
+      return startDate.advance(ee.Number(dayOffset), 'day'); 
+    });
+}
+
+// Convierte ImageCollection a bandas diarias
+function toDailyBands(ic, prefix) {
+  var banded = ic.toBands();
+  var imgList = ic.toList(ic.size());
+  
+  var names = imgList.map(function(img) {
+    var date = ee.Image(img).date();
+    return ee.String(prefix).cat('_').cat(date.format('YYYYMMdd'));
+  });
+  
+  return banded.rename(names);
+}
+
+// Función CORREGIDA para aplicar máscara de nubes Landsat
+function maskLandsatClouds(image) {
+  var qa = image.select('QA_PIXEL');
+  // Máscara más efectiva para nubes y sombras
+  var cloudMask = qa.bitwiseAnd(1 << 3).eq(0); // Nubes
+  var shadowMask = qa.bitwiseAnd(1 << 4).eq(0); // Sombras
+  var cirrusMask = qa.bitwiseAnd(1 << 2).eq(0); // Cirros
+  return image.updateMask(cloudMask).updateMask(shadowMask).updateMask(cirrusMask);
+}
+
+// Función para escalar bandas Landsat correctamente
+function applyScaleFactors(image) {
+  var opticalBands = image.select('SR_B.').multiply(0.0000275).add(-0.2);
+  var thermalBands = image.select('ST_B.*').multiply(0.00341802).add(149.0);
+  return image.addBands(opticalBands, null, true)
+              .addBands(thermalBands, null, true);
+}
+
+// Función para exportar TODAS las imágenes de una colección
+function exportAllImages(collection, folderName, prefix, scale, region, visualizationParams) {
+  var count = collection.size();
+  print('📤 Preparando para exportar ' + count.getInfo() + ' imágenes: ' + prefix);
+  
+  var imageList = collection.toList(collection.size());
+  
+  // Iterar sobre todas las imágenes
+  for (var i = 0; i < imageList.size().getInfo(); i++) {
+    var image = ee.Image(imageList.get(i));
+    var date = image.date().format('YYYYMMdd').getInfo();
+    var imageId = image.id().getInfo() || prefix + '_' + date;
+    
+    // Aplicar parámetros de visualización si se proporcionan
+    var imageToExport = visualizationParams ? 
+        image.visualize(visualizationParams) : image;
+    
+    Export.image.toDrive({
+      image: imageToExport,
+      description: prefix + '_' + date,
+      folder: folderName,
+      fileNamePrefix: prefix + '_' + date,
+      region: region,
+      scale: scale,
+      maxPixels: 1e13,
+      crs: 'EPSG:4326',
+      fileFormat: 'GeoTIFF'
+    });
+  }
+}
+
+// Función para exportar imágenes diarias de incendios
+function exportDailyFireImages(dailyCollection, folderName, prefix, scale, region) {
+  var count = dailyCollection.size();
+  print('📤 Preparando para exportar ' + count.getInfo() + ' imágenes diarias: ' + prefix);
+  
+  var imageList = dailyCollection.toList(dailyCollection.size());
+  
+  for (var i = 0; i < imageList.size().getInfo(); i++) {
+    var image = ee.Image(imageList.get(i));
+    var date = image.get('date').getInfo().replace(/-/g, '');
+    
+    Export.image.toDrive({
+      image: image,
+      description: prefix + '_' + date,
+      folder: folderName,
+      fileNamePrefix: prefix + '_' + date,
+      region: region,
+      scale: scale,
+      maxPixels: 1e13,
+      crs: 'EPSG:4326',
+      fileFormat: 'GeoTIFF'
+    });
+  }
+}
+
+// =============================
+// 3) PROCESAMIENTO DE IMÁGENES LANDSAT A COLOR REAL
+// =============================
+
+// A. OBTENER Y PROCESAR IMÁGENES LANDSAT CORRECTAMENTE
+var landsatCollection = ee.ImageCollection('LANDSAT/LC08/C02/T1_L2')
+  .filterBounds(ROI)
+  .filterDate(DATE_START, DATE_END)
+  .map(applyScaleFactors)
+  .map(maskLandsatClouds)
+  .sort('CLOUD_COVER');
+
+print('✅ Imágenes Landsat procesadas:', landsatCollection.size());
+
+// Parámetros de visualización para Landsat
+var landsatVisualization = {
+  naturalColor: {
+    bands: ['SR_B4', 'SR_B3', 'SR_B2'],
+    min: 0.0,
+    max: 0.3,
+    gamma: 1.0
+  },
+  infraredColor: {
+    bands: ['SR_B5', 'SR_B4', 'SR_B3'],
+    min: 0.0,
+    max: 0.3,
+    gamma: 1.0
+  },
+  fireColor: {
+    bands: ['SR_B7', 'SR_B5', 'SR_B4'],
+    min: 0.0,
+    max: 0.3,
+    gamma: 1.0
+  }
+};
+
+// =============================
+// 4) PROCESAMIENTO DE IMÁGENES MODIS EN SU RESOLUCIÓN ÓPTIMA
+// =============================
+
+// A. OBTENER DATOS MODIS CON MEJOR RESOLUCIÓN (500m en lugar de 1000m)
+var modisReflectance = ee.ImageCollection('MODIS/061/MOD09GA')
+  .filterBounds(ROI)
+  .filterDate(DATE_START, DATE_END);
+
+print('✅ Imágenes MODIS de 500m:', modisReflectance.size());
+
+// Parámetros de visualización para MODIS
+var modisVisualization = {
+  naturalColor: {
+    bands: ['sur_refl_b01', 'sur_refl_b04', 'sur_refl_b03'],
+    min: 0,
+    max: 4000,
+    gamma: 1.2
+  },
+  infraredColor: {
+    bands: ['sur_refl_b02', 'sur_refl_b01', 'sur_refl_b04'],
+    min: 0,
+    max: 4000,
+    gamma: 1.2
+  }
+};
+
+// =============================
+// 5) DETECCIÓN DE INCENDIOS MODIS (500m)
+// =============================
+var modisFM = ee.ImageCollection('MODIS/061/MOD14A1')
+  .select('FireMask')
+  .filterBounds(ROI)
+  .filterDate(DATE_START, DATE_END);
+
+print('✅ Imágenes MODIS FireMask:', modisFM.size());
+
+var dates = listDailyDates(DATE_START, DATE_END);
+print('📅 Días a procesar:', dates.size());
+
+var modisDailyIC = ee.ImageCollection.fromImages(
+  dates.map(function(d) {
+    d = ee.Date(d);
+    var dayEnd = d.advance(1, 'day');
+    var dayName = d.format('YYYY-MM-dd');
+    
+    var dayCollection = modisFM.filterDate(d, dayEnd);
+    var hasData = dayCollection.size().gt(0);
+    
+    var fireImage = ee.Image(ee.Algorithms.If({
+      condition: hasData,
+      trueCase: dayCollection.max()
+                .gt(FIREMASK_THRESHOLD)
+                .rename('fire_mask')
+                .unmask(0),
+      falseCase: ee.Image(0).rename('fire_mask')
+    }));
+    
+    return fireImage
+      .set({
+        'system:time_start': d.millis(),
+        'date': dayName,
+        'has_data': hasData
+      })
+      .clip(ROI)
+      .reproject('EPSG:4326', null, SCALE_MODIS);
+  })
+);
+
+// =======================================
+// 6) PUNTOS ACTIVOS FIRMS (VIIRS - 375m)
+// =======================================
+var firmsViirs = ee.FeatureCollection('FIRMS')
+  .filterBounds(ROI)
+  .filterDate(DATE_START, DATE_END)
+  .filter(ee.Filter.eq('instrument', 'VIIRS'));
+
+print('✅ Puntos VIIRS FIRMS encontrados:', firmsViirs.size());
+
+var viirsDailyIC = ee.ImageCollection.fromImages(
+  dates.map(function(d) {
+    d = ee.Date(d);
+    var dayEnd = d.advance(1, 'day');
+    
+    var ptsDay = firmsViirs.filterDate(d, dayEnd);
+    var base = ee.Image(0).byte().rename('fire_detection');
+    
+    var painted = base.paint({
+      featureCollection: ptsDay,
+      color: 1
+    });
+    
+    var buffered = painted.focal_max({
+      kernel: ee.Kernel.circle({radius: 2, units: 'pixels'})
+    });
+    
+    return buffered
+      .set({
+        'system:time_start': d.millis(),
+        'date': d.format('YYYY-MM-dd'),
+        'points_count': ptsDay.size()
+      })
+      .clip(ROI)
+      .reproject('EPSG:4326', null, SCALE_VIIRS);
+  })
+);
+
+// ======================
+// 7) VISUALIZACIÓN EN MAPA
+// ======================
+Map.centerObject(ROI, 9);
+Map.addLayer(ROI, {color: 'FF0000'}, '🗺️ Región de Estudio - Madera, Chihuahua', true);
+
+// Añadir algunas imágenes de ejemplo para visualización
+if (landsatCollection.size().getInfo() > 0) {
+  var landsatSample = landsatCollection.first();
+  Map.addLayer(landsatSample.visualize(landsatVisualization.naturalColor), 
+               {}, '🌍 Landsat Ejemplo - Color Natural', true);
+}
+
+if (modisReflectance.size().getInfo() > 0) {
+  var modisSample = modisReflectance.first();
+  Map.addLayer(modisSample.visualize(modisVisualization.naturalColor), 
+               {}, '🛰️ MODIS Ejemplo - Color Natural', false);
+}
+
+// Añadir detecciones de incendios si existen
+var visFire = {
+  min: 0,
+  max: 1,
+  palette: ['000000', 'ff0000', 'ffff00']
+};
+
+if (modisDailyIC.size().getInfo() > 0) {
+  Map.addLayer(modisDailyIC.first(), visFire, '⚠️ MODIS - Detección Fuego (500m)', false);
+}
+
+if (viirsDailyIC.size().getInfo() > 0) {
+  Map.addLayer(viirsDailyIC.first(), visFire, '📍 VIIRS - Puntos Activos (375m)', false);
+}
+
+// =====================
+// 8) EXPORTACIONES A DRIVE - TODAS LAS IMÁGENES
+// =====================
+
+// A. EXPORTAR TODAS LAS IMÁGENES LANDSAT INDIVIDUALMENTE
+if (landsatCollection.size().getInfo() > 0) {
+  print('=== 🖼️ EXPORTANDO TODAS LAS IMÁGENES LANDSAT ===');
+  
+  // Exportar cada imagen Landsat en los tres estilos de color
+  var landsatList = landsatCollection.toList(landsatCollection.size());
+  
+  for (var i = 0; i < landsatList.size().getInfo(); i++) {
+    var landsatImage = ee.Image(landsatList.get(i));
+    var date = landsatImage.date().format('YYYYMMdd').getInfo();
+    var imageId = landsatImage.id().getInfo() || 'Landsat_' + date;
+    
+    // 1. Color Natural
+    Export.image.toDrive({
+      image: landsatImage.visualize(landsatVisualization.naturalColor),
+      description: 'Landsat_Natural_' + date,
+      folder: DRIVE_FOLDER,
+      fileNamePrefix: 'landsat_natural_' + date,
+      region: ROI,
+      scale: SCALE_LANDSAT,
+      maxPixels: 1e13,
+      crs: 'EPSG:4326',
+      fileFormat: 'GeoTIFF'
+    });
+    
+    // 2. Color Infrarrojo
+    Export.image.toDrive({
+      image: landsatImage.visualize(landsatVisualization.infraredColor),
+      description: 'Landsat_Infrared_' + date,
+      folder: DRIVE_FOLDER,
+      fileNamePrefix: 'landsat_infrared_' + date,
+      region: ROI,
+      scale: SCALE_LANDSAT,
+      maxPixels: 1e13,
+      crs: 'EPSG:4326',
+      fileFormat: 'GeoTIFF'
+    });
+    
+    // 3. Falso Color Incendios
+    Export.image.toDrive({
+      image: landsatImage.visualize(landsatVisualization.fireColor),
+      description: 'Landsat_FireColor_' + date,
+      folder: DRIVE_FOLDER,
+      fileNamePrefix: 'landsat_firecolor_' + date,
+      region: ROI,
+      scale: SCALE_LANDSAT,
+      maxPixels: 1e13,
+      crs: 'EPSG:4326',
+      fileFormat: 'GeoTIFF'
+    });
+  }
+}
+
+// B. EXPORTAR TODAS LAS IMÁGENES MODIS INDIVIDUALMENTE
+if (modisReflectance.size().getInfo() > 0) {
+  print('=== 🛰️ EXPORTANDO TODAS LAS IMÁGENES MODIS ===');
+  
+  exportAllImages(modisReflectance, DRIVE_FOLDER, 'MODIS_Natural', 
+                  SCALE_MODIS, ROI, modisVisualization.naturalColor);
+  
+  exportAllImages(modisReflectance, DRIVE_FOLDER, 'MODIS_Infrared', 
+                  SCALE_MODIS, ROI, modisVisualization.infraredColor);
+}
+
+// C. EXPORTAR TODAS LAS DETECCIONES DE INCENDIOS MODIS DIARIAS
+if (modisDailyIC.size().getInfo() > 0) {
+  print('=== 🔥 EXPORTANDO DETECCIONES DE INCENDIOS MODIS DIARIAS ===');
+  exportDailyFireImages(modisDailyIC, DRIVE_FOLDER, 'MODIS_FireMask', 
+                       SCALE_MODIS, ROI);
+}
+
+// D. EXPORTAR TODAS LAS DETECCIONES VIIRS DIARIAS
+if (viirsDailyIC.size().getInfo() > 0) {
+  print('=== 📍 EXPORTANDO DETECCIONES VIIRS DIARIAS ===');
+  exportDailyFireImages(viirsDailyIC, DRIVE_FOLDER, 'VIIRS_Fire', 
+                       SCALE_VIIRS, ROI);
+}
+
+// E. EXPORTAR PUNTOS FIRMS ORIGINALES
+if (firmsViirs.size().getInfo() > 0) {
+  Export.table.toDrive({
+    collection: firmsViirs,
+    description: 'VIIRS_Fire_Points_All',
+    folder: DRIVE_FOLDER,
+    fileNamePrefix: 'viirs_fire_points_all',
+    fileFormat: 'CSV'
+  });
+}
+
+// =====================
+// 9) INFORMACIÓN FINAL
+// =====================
+print('=== 📊 RESUMEN FINAL - MADERA, CHIHUAHUA ===');
+print('📍 Región: Área forestal de Madera, Chihuahua, México');
+print('🗺️ Coordenadas:', ROI);
+print('📅 Período:', DATE_START, 'a', DATE_END);
+print('');
+print('🖼️ LANDSAT - TODAS LAS IMÁGENES (30m):');
+print('   - landsat_natural_YYYYMMDD.tif → Color natural por fecha');
+print('   - landsat_infrared_YYYYMMDD.tif → Color infrarrojo por fecha');
+print('   - landsat_firecolor_YYYYMMDD.tif → Falso color incendios por fecha');
+print('');
+print('🛰️ MODIS - TODAS LAS IMÁGENES (500m):');
+print('   - MODIS_Natural_YYYYMMDD.tif → Color natural por fecha');
+print('   - MODIS_Infrared_YYYYMMDD.tif → Color infrarrojo por fecha');
+print('   - MODIS_FireMask_YYYYMMDD.tif → Detección incendios por día');
+print('');
+print('📡 VIIRS - TODAS LAS DETECCIONES (375m):');
+print('   - VIIRS_Fire_YYYYMMDD.tif → Puntos activos por día');
+print('   - viirs_fire_points_all.csv → Todos los puntos FIRMS');
+print('');
+print('✅ Se exportarán TODAS las imágenes disponibles en las fechas indicadas');
+print('✅ Región específica: Madera, Chihuahua - Área forestal');
+print('📁 Carpeta en Drive: "' + DRIVE_FOLDER + '"');
+print('⏰ Las exportaciones pueden tomar tiempo según el número de imágenes');
+
+// Información adicional sobre el número de imágenes
+print('=== 🔢 ESTADÍSTICAS DE EXPORTACIÓN ===');
+print('Landsat images:', landsatCollection.size());
+print('MODIS reflectance images:', modisReflectance.size());
+print('MODIS fire detection days:', modisDailyIC.size());
+print('VIIRS fire detection days:', viirsDailyIC.size());
+print('FIRMS points:', firmsViirs.size());

@@ -1,0 +1,405 @@
+// =============================================
+// PROGRAMA CORREGIDO: DETECCIÓN DE INCENDIOS 
+// LANDSAT EN COLOR REAL + MODIS EN SU RESOLUCIÓN ÓPTIMA
+// =============================================
+
+// 0) PARÁMETROS DEL USUARIO
+// =========================
+//var ROI = ee.Geometry.Rectangle([-118.15, 34.15, -118.05, 34.25]); // Área de Pasadena/Eaton Canyon
+var ROI = ee.Geometry.Rectangle([-118.45, 33.95, -117.75, 34.45]); // Gran área de Los Ángeles
+
+var DATE_START = '2025-01-05';  // Fechas con datos reales
+var DATE_END = '2025-01-10';
+
+// Resoluciones ÓPTIMAS para cada sensor
+var SCALE_LANDSAT = 30;    // Alta resolución para Landsat
+var SCALE_MODIS = 500;     // Resolución óptima para MODIS (no 1000m)
+var SCALE_VIIRS = 375;     // Resolución nativa VIIRS
+var FIREMASK_THRESHOLD = 7;
+
+// =====================
+// 1) DIAGNÓSTICO INICIAL
+// =====================
+print('=== DIAGNÓSTICO INICIAL ===');
+
+// Verificar datos MODIS
+var modisTest = ee.ImageCollection('MODIS/061/MOD14A1')
+  .filterBounds(ROI)
+  .filterDate(DATE_START, DATE_END);
+print('Imágenes MODIS disponibles:', modisTest.size());
+
+// Verificar datos VIIRS FIRMS
+var firmsTest = ee.FeatureCollection('FIRMS')
+  .filterBounds(ROI)
+  .filterDate(DATE_START, DATE_END);
+print('Puntos FIRMS disponibles:', firmsTest.size());
+
+// Verificar datos Landsat
+var landsatTest = ee.ImageCollection('LANDSAT/LC08/C02/T1_L2')
+  .filterBounds(ROI)
+  .filterDate(DATE_START, DATE_END);
+print('Imágenes Landsat disponibles:', landsatTest.size());
+
+// =====================
+// 2) FUNCIONES AUXILIARES
+// =====================
+
+// Genera lista de fechas día a día
+function listDailyDates(start, end) {
+  var startDate = ee.Date(start);
+  var endDate = ee.Date(end);
+  var nDays = endDate.difference(startDate, 'day').toInt();
+  
+  return ee.List.sequence(0, nDays.subtract(1))
+    .map(function(dayOffset) { 
+      return startDate.advance(ee.Number(dayOffset), 'day'); 
+    });
+}
+
+// Convierte ImageCollection a bandas diarias
+function toDailyBands(ic, prefix) {
+  var banded = ic.toBands();
+  var imgList = ic.toList(ic.size());
+  
+  var names = imgList.map(function(img) {
+    var date = ee.Image(img).date();
+    return ee.String(prefix).cat('_').cat(date.format('YYYYMMdd'));
+  });
+  
+  return banded.rename(names);
+}
+
+// Función CORREGIDA para aplicar máscara de nubes Landsat
+function maskLandsatClouds(image) {
+  var qa = image.select('QA_PIXEL');
+  // Máscara más efectiva para nubes y sombras
+  var cloudMask = qa.bitwiseAnd(1 << 3).eq(0); // Nubes
+  var shadowMask = qa.bitwiseAnd(1 << 4).eq(0); // Sombras
+  var cirrusMask = qa.bitwiseAnd(1 << 2).eq(0); // Cirros
+  return image.updateMask(cloudMask).updateMask(shadowMask).updateMask(cirrusMask);
+}
+
+// Función para escalar bandas Landsat correctamente
+function applyScaleFactors(image) {
+  var opticalBands = image.select('SR_B.').multiply(0.0000275).add(-0.2);
+  var thermalBands = image.select('ST_B.*').multiply(0.00341802).add(149.0);
+  return image.addBands(opticalBands, null, true)
+              .addBands(thermalBands, null, true);
+}
+
+// =============================
+// 3) PROCESAMIENTO DE IMÁGENES LANDSAT A COLOR REAL
+// =============================
+
+// A. OBTENER Y PROCESAR IMÁGENES LANDSAT CORRECTAMENTE
+var landsatCollection = ee.ImageCollection('LANDSAT/LC08/C02/T1_L2')
+  .filterBounds(ROI)
+  .filterDate(DATE_START, DATE_END)
+  .map(applyScaleFactors)  // APLICAR FACTORES DE ESCALA
+  .map(maskLandsatClouds)
+  .sort('CLOUD_COVER');
+
+print('✅ Imágenes Landsat procesadas:', landsatCollection.size());
+
+// B. CREAR COMPOSICIÓN LANDSAT CON COLOR REAL MEJORADO
+var landsatComposite = landsatCollection.mosaic().clip(ROI);
+
+// 1. COLOR NATURAL MEJORADO (RGB verdadero con mejor contraste)
+var landsatNaturalColor = landsatComposite.visualize({
+  bands: ['SR_B4', 'SR_B3', 'SR_B2'], // Rojo, Verde, Azul
+  min: 0.0,  // Ajustado para mejor visualización
+  max: 0.3,  // Ajustado para mejor contraste
+  gamma: 1.0  // Gamma neutral para colores reales
+});
+
+// 2. COLOR INFRARROJO VIVO 
+var landsatInfraredColor = landsatComposite.visualize({
+  bands: ['SR_B5', 'SR_B4', 'SR_B3'], // Infrarrojo, Rojo, Verde
+  min: 0.0,
+  max: 0.3,
+  gamma: 1.0
+});
+
+// 3. FALSO COLOR PARA INCENDIOS MEJORADO
+var landsatFireColor = landsatComposite.visualize({
+  bands: ['SR_B7', 'SR_B5', 'SR_B4'], // SWIR2, SWIR1, Rojo
+  min: 0.0,
+  max: 0.3,
+  gamma: 1.0
+});
+
+print('✅ Composiciones Landsat a color REAL creadas');
+
+// =============================
+// 4) PROCESAMIENTO DE IMÁGENES MODIS EN SU RESOLUCIÓN ÓPTIMA
+// =============================
+
+// A. OBTENER DATOS MODIS CON MEJOR RESOLUCIÓN (500m en lugar de 1000m)
+var modisReflectance = ee.ImageCollection('MODIS/061/MOD09GA') // Producto de reflectancia de 500m
+  .filterBounds(ROI)
+  .filterDate(DATE_START, DATE_END);
+
+print('✅ Imágenes MODIS de 500m:', modisReflectance.size());
+
+// B. CREAR COMPOSICIONES MODIS EN SU RESOLUCIÓN NATIVA
+var modisComposite = modisReflectance.mosaic().clip(ROI);
+
+// MODIS Color Natural en 500m (mucho menos pixelado)
+var modisNaturalColor = modisComposite.visualize({
+  bands: ['sur_refl_b01', 'sur_refl_b04', 'sur_refl_b03'], // Rojo, Verde, Azul MODIS
+  min: 0,
+  max: 4000,  // Ajustado para MODIS
+  gamma: 1.2
+});
+
+// MODIS Color Infrarrojo en 500m
+var modisInfraredColor = modisComposite.visualize({
+  bands: ['sur_refl_b02', 'sur_refl_b01', 'sur_refl_b04'], // Infrarrojo, Rojo, Verde MODIS
+  min: 0,
+  max: 4000,
+  gamma: 1.2
+});
+
+print('✅ Composiciones MODIS en resolución óptima (500m)');
+
+// =============================
+// 5) DETECCIÓN DE INCENDIOS MODIS (500m)
+// =============================
+var modisFM = ee.ImageCollection('MODIS/061/MOD14A1')
+  .select('FireMask')
+  .filterBounds(ROI)
+  .filterDate(DATE_START, DATE_END);
+
+print('✅ Imágenes MODIS FireMask:', modisFM.size());
+
+var dates = listDailyDates(DATE_START, DATE_END);
+print('📅 Días a procesar:', dates.size());
+
+var modisDailyIC = ee.ImageCollection.fromImages(
+  dates.map(function(d) {
+    d = ee.Date(d);
+    var dayEnd = d.advance(1, 'day');
+    var dayName = d.format('YYYY-MM-dd');
+    
+    var dayCollection = modisFM.filterDate(d, dayEnd);
+    var hasData = dayCollection.size().gt(0);
+    
+    var fireImage = ee.Image(ee.Algorithms.If({
+      condition: hasData,
+      trueCase: dayCollection.max()
+                .gt(FIREMASK_THRESHOLD)
+                .rename('fire_mask')
+                .unmask(0),
+      falseCase: ee.Image(0).rename('fire_mask')
+    }));
+    
+    return fireImage
+      .set({
+        'system:time_start': d.millis(),
+        'date': dayName,
+        'has_data': hasData
+      })
+      .clip(ROI)
+      .reproject('EPSG:4326', null, SCALE_MODIS); // 500m para MODIS
+  })
+);
+
+var modisDailyBands = toDailyBands(modisDailyIC, 'MODIS');
+print('🎯 Bandas MODIS de incendios (500m):', modisDailyBands.bandNames());
+
+// =======================================
+// 6) PUNTOS ACTIVOS FIRMS (VIIRS - 375m)
+// =======================================
+var firmsViirs = ee.FeatureCollection('FIRMS')
+  .filterBounds(ROI)
+  .filterDate(DATE_START, DATE_END)
+  .filter(ee.Filter.eq('instrument', 'VIIRS'));
+
+print('✅ Puntos VIIRS FIRMS encontrados:', firmsViirs.size());
+
+var viirsDailyIC = ee.ImageCollection.fromImages(
+  dates.map(function(d) {
+    d = ee.Date(d);
+    var dayEnd = d.advance(1, 'day');
+    
+    var ptsDay = firmsViirs.filterDate(d, dayEnd);
+    var base = ee.Image(0).byte().rename('fire_detection');
+    
+    var painted = base.paint({
+      featureCollection: ptsDay,
+      color: 1
+    });
+    
+    var buffered = painted.focal_max({
+      kernel: ee.Kernel.circle({radius: 2, units: 'pixels'})
+    });
+    
+    return buffered
+      .set({
+        'system:time_start': d.millis(),
+        'date': d.format('YYYY-MM-dd'),
+        'points_count': ptsDay.size()
+      })
+      .clip(ROI)
+      .reproject('EPSG:4326', null, SCALE_VIIRS); // 375m para VIIRS
+  })
+);
+
+var viirsDailyBands = toDailyBands(viirsDailyIC, 'VIIRS');
+
+// ======================
+// 7) VISUALIZACIÓN EN MAPA
+// ======================
+Map.centerObject(ROI, 12);
+
+// A. Añadir imágenes LANDSAT A COLOR REAL (PREDETERMINADO)
+Map.addLayer(landsatNaturalColor, {}, '🌍 Landsat - Color Natural (30m)', true);
+Map.addLayer(landsatInfraredColor, {}, '🎨 Landsat - Color Infrarrojo (30m)', false);
+Map.addLayer(landsatFireColor, {}, '🔥 Landsat - Falso Color Incendios (30m)', false);
+
+// B. Añadir imágenes MODIS (PARA COMPARACIÓN)
+Map.addLayer(modisNaturalColor, {}, '🛰️ MODIS - Color Natural (500m)', false);
+Map.addLayer(modisInfraredColor, {}, '📡 MODIS - Color Infrarrojo (500m)', false);
+
+// C. Añadir detecciones de incendios
+var visFire = {
+  min: 0,
+  max: 1,
+  palette: ['000000', 'ff0000', 'ffff00']
+};
+
+if (modisDailyIC.size().getInfo() > 0) {
+  Map.addLayer(modisDailyIC.first(), visFire, '⚠️ MODIS - Detección Fuego (500m)', true);
+}
+
+if (viirsDailyIC.size().getInfo() > 0) {
+  Map.addLayer(viirsDailyIC.first(), visFire, '📍 VIIRS - Puntos Activos (375m)', true);
+}
+
+// D. Añadir región de estudio
+Map.addLayer(ee.Image().paint(ROI, 0, 2), {palette: ['00FFFF']}, '🗺️ Región de Estudio', true);
+
+// =====================
+// 8) EXPORTACIONES A DRIVE - RESOLUCIONES ÓPTIMAS
+// =====================
+
+// A. EXPORTAR IMÁGENES LANDSAT A COLOR REAL (30m)
+if (landsatCollection.size().getInfo() > 0) {
+  // 1. Landsat Color Natural MEJORADO
+  Export.image.toDrive({
+    image: landsatNaturalColor,
+    description: 'Landsat_Color_Natural_30m',
+    folder: 'GEE_Fire_Images',
+    fileNamePrefix: 'landsat_natural_color_30m',
+    region: ROI,
+    scale: SCALE_LANDSAT, // 30m - Alta resolución
+    maxPixels: 1e13,
+    crs: 'EPSG:4326',
+    fileFormat: 'GeoTIFF'
+  });
+  
+  // 2. Landsat Color Infrarrojo MEJORADO
+  Export.image.toDrive({
+    image: landsatInfraredColor,
+    description: 'Landsat_Color_Infrarrojo_30m',
+    folder: 'GEE_Fire_Images',
+    fileNamePrefix: 'landsat_infrared_color_30m',
+    region: ROI,
+    scale: SCALE_LANDSAT, // 30m
+    maxPixels: 1e13,
+    crs: 'EPSG:4326',
+    fileFormat: 'GeoTIFF'
+  });
+  
+  // 3. Landsat Falso Color Incendios MEJORADO
+  Export.image.toDrive({
+    image: landsatFireColor,
+    description: 'Landsat_Falso_Color_Incendios_30m',
+    folder: 'GEE_Fire_Images',
+    fileNamePrefix: 'landsat_fire_color_30m',
+    region: ROI,
+    scale: SCALE_LANDSAT, // 30m
+    maxPixels: 1e13,
+    crs: 'EPSG:4326',
+    fileFormat: 'GeoTIFF'
+  });
+}
+
+// B. EXPORTAR IMÁGENES MODIS EN SU RESOLUCIÓN ÓPTIMA (500m)
+if (modisReflectance.size().getInfo() > 0) {
+  // MODIS Color Natural (500m - menos pixelado)
+  Export.image.toDrive({
+    image: modisNaturalColor,
+    description: 'MODIS_Color_Natural_500m',
+    folder: 'GEE_Fire_Images',
+    fileNamePrefix: 'modis_natural_color_500m',
+    region: ROI,
+    scale: SCALE_MODIS, // 500m - Resolución óptima MODIS
+    maxPixels: 1e13,
+    crs: 'EPSG:4326',
+    fileFormat: 'GeoTIFF'
+  });
+  
+  // MODIS Color Infrarrojo (500m)
+  Export.image.toDrive({
+    image: modisInfraredColor,
+    description: 'MODIS_Color_Infrarrojo_500m',
+    folder: 'GEE_Fire_Images',
+    fileNamePrefix: 'modis_infrared_color_500m',
+    region: ROI,
+    scale: SCALE_MODIS, // 500m
+    maxPixels: 1e13,
+    crs: 'EPSG:4326',
+    fileFormat: 'GeoTIFF'
+  });
+}
+
+// C. EXPORTAR DETECCIONES DE INCENDIOS
+if (modisDailyIC.size().getInfo() > 0) {
+  Export.image.toDrive({
+    image: modisDailyBands.selfMask(),
+    description: 'MODIS_Fire_Masks_500m',
+    folder: 'GEE_Fire_Images',
+    fileNamePrefix: 'modis_fire_masks_500m',
+    region: ROI,
+    scale: SCALE_MODIS, // 500m
+    maxPixels: 1e13,
+    crs: 'EPSG:4326',
+    fileFormat: 'GeoTIFF'
+  });
+}
+
+// D. EXPORTAR PUNTOS FIRMS
+if (firmsViirs.size().getInfo() > 0) {
+  Export.table.toDrive({
+    collection: firmsViirs,
+    description: 'VIIRS_Fire_Points',
+    folder: 'GEE_Fire_Images',
+    fileNamePrefix: 'viirs_fire_points',
+    fileFormat: 'CSV'
+  });
+}
+
+// =====================
+// 9) INFORMACIÓN FINAL
+// =====================
+print('=== 📊 RESUMEN FINAL - RESOLUCIONES ÓPTIMAS ===');
+print('📍 Región:', ROI);
+print('📅 Período:', DATE_START, 'a', DATE_END);
+print('');
+print('🖼️ LANDSAT - ALTA RESOLUCIÓN (30m):');
+print('   - landsat_natural_color_30m.tif → COLOR REAL MEJORADO');
+print('   - landsat_infrared_color_30m.tif → Color infrarrojo');
+print('   - landsat_fire_color_30m.tif → Falso color incendios');
+print('');
+print('🛰️ MODIS - RESOLUCIÓN ÓPTIMA (500m):');
+print('   - modis_natural_color_500m.tif → Menos pixelado');
+print('   - modis_infrared_color_500m.tif → Color infrarrojo');
+print('   - modis_fire_masks_500m.tif → Detección incendios');
+print('');
+print('📡 VIIRS - RESOLUCIÓN NATIVA (375m):');
+print('   - viirs_fire_points.csv → Puntos activos');
+print('');
+print('✅ Landsat ahora en COLOR REAL con alta resolución');
+print('✅ MODIS menos pixelado con resolución óptima');
+print('📁 Carpeta en Drive: "GEE_Fire_Images"');
